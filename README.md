@@ -1,7 +1,7 @@
 # booru-scraper
 
 <!-- BADGES:START -->
-[![tests](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/actions/workflows/tests.yml/badge.svg)](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/actions/workflows/tests.yml) [![Latest release](https://img.shields.io/badge/release-v0.2.0-blue)](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/releases/latest) [Open tracker issues](https://gitea.rkahome.work/SleepyShoggoth/homelab-tracker/issues?q=booru-scraper&type=all&state=open) [Pending Renovate PRs](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/pulls?type=all&state=open&q=renovate)
+[![tests](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/actions/workflows/tests.yml/badge.svg)](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/actions/workflows/tests.yml) [Releases](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/releases) [Open tracker issues](https://gitea.rkahome.work/SleepyShoggoth/homelab-tracker/issues?q=booru-scraper&type=all&state=open) [Pending Renovate PRs](https://gitea.rkahome.work/SleepyShoggoth/booru-scraper/pulls?type=all&state=open&q=renovate)
 <!-- BADGES:END -->
 
 Pull posts from booru-style image boards into your self-hosted [szurubooru](https://github.com/rr-/szurubooru). Start a scrape from your browser, watch it live, and let the app handle tags and duplicates.
