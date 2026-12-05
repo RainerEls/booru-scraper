@@ -4,7 +4,7 @@ asyncpg==0.32.0
 certifi==2026.11.20
 cryptography==51.0.1
 fastapi==0.165.1
-httpx2==2.17.1
+httpx2==2.18.0
 jinja2==3.1.6
 pydantic==2.14.4
 python-dotenv==1.2.4
