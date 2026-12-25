@@ -1006,3 +1006,44 @@ def test_a_job_stopped_before_it_starts_is_finished(monkeypatch, fake_db):
 
     assert job.events[-1] == {"status": "stopped"}
     assert job.finished
+
+
+class NotesFailFor(FakeSource):
+    def __init__(self, posts, failing, error):
+        super().__init__(posts)
+        self.failing = failing
+        self.error = error
+
+    async def grab_notes(self, post):
+        if post["id"] == self.failing:
+            raise self.error
+
+
+def test_a_notes_failure_releases_that_post_and_keeps_searching(monkeypatch, fake_db):
+    use_szurubooru(monkeypatch, lambda request: httpx2.Response(200, json={"id": 7}))
+    source = NotesFailFor([fake_post(1), fake_post(2)], 1, httpx2.ConnectError("refused"))
+
+    messages = run_fake_scrape(monkeypatch, source)
+
+    assert set(fake_db.posts) == {("fake", 2)}
+    assert fake_db.posts[("fake", 2)]["status"] == "processed"
+    assert (messages[-2]["processed"], messages[-2]["failed"]) == (1, 1)
+    assert fake_db.saved["failed_posts"] == [1]
+
+
+def test_posts_whose_notes_fail_count_towards_the_limit(monkeypatch, fake_db):
+    use_szurubooru(monkeypatch, lambda request: httpx2.Response(200, json={"id": 7}))
+    source = NotesFailFor([fake_post(1), fake_post(2), fake_post(3)], 1, httpx2.ConnectError("refused"))
+
+    run_fake_scrape(monkeypatch, source, limit=2)
+
+    assert source.yielded == 2
+
+
+def test_a_run_ended_while_fetching_notes_releases_the_post(monkeypatch, fake_db):
+    source = NotesFailFor([fake_post(1)], 1, asyncio.CancelledError())
+
+    run_fake_scrape(monkeypatch, source)
+
+    assert fake_db.runs[1] == "stopped"
+    assert fake_db.posts == {}

@@ -145,6 +145,12 @@ async def merge_uploaded_post(job, source, db_entry, post, other_post):
         job.count("skipped", f"Post {post['id']} already uploaded, merged into booru post {other_post}")
 
 
+def record_failure(job, post, e):
+    logger.exception(f"Unhandled exception processing post {post['id']}")
+    job.failures.append({"id": post["id"], "error": describe(e), "url": post["file_url"], "tags": post["tags"]})
+    job.count("failed", f"Post {post['id']} failed: {describe(e)}", "error")
+
+
 async def process_post(source, db_entry, post, semaphore, job):
     async with semaphore:
         try:
@@ -173,9 +179,7 @@ async def process_post(source, db_entry, post, semaphore, job):
         except SetupProblem:
             raise
         except Exception as e:
-            logger.exception(f"Unhandled exception processing post {post['id']}")
-            job.failures.append({"id": post["id"], "error": describe(e), "url": post["file_url"], "tags": post["tags"]})
-            job.count("failed", f"Post {post['id']} failed: {describe(e)}", "error")
+            record_failure(job, post, e)
         finally:
             job.advance()
 
@@ -202,6 +206,19 @@ async def claim_if_new(job, source_name, post, duplicates):
     return db_entry
 
 
+async def add_notes(job, source, db_entry, post):
+    """Fetch a post's notes, or release the post so a later run can upload it complete. Says if it worked."""
+    try:
+        post["notes"] = await source.grab_notes(post)
+    except SetupProblem:
+        raise
+    except Exception as e:
+        await db.release_claims([db_entry])
+        record_failure(job, post, e)
+        return False
+    return True
+
+
 async def find_new_posts(job, spec, new_posts, duplicates):
     source = SOURCES[spec.source]
     if spec.post_ids:
@@ -221,10 +238,11 @@ async def find_new_posts(job, spec, new_posts, duplicates):
                     return
                 continue
             known_in_a_row = 0
-            post["notes"] = await source.grab_notes(post)
             new_posts.append((db_entry, post))
+            if not await add_notes(job, source, db_entry, post):
+                new_posts.pop()
             job.advance()
-            if len(new_posts) >= spec.limit:
+            if len(new_posts) + len(job.failures) >= spec.limit:
                 return
     except SetupProblem:
         raise
@@ -279,8 +297,10 @@ async def merge_duplicates(job, source, duplicates):
     for db_entry, post in duplicates:
         booru_post = await db.booru_post_for_md5(post["md5"])
         if booru_post is None:
-            post["notes"] = await source.grab_notes(post)
-            await process_post(source, db_entry, post, semaphore, job)
+            if await add_notes(job, source, db_entry, post):
+                await process_post(source, db_entry, post, semaphore, job)
+            else:
+                job.advance()
             continue
         try:
             await merge_duplicate(job, source, db_entry, post, booru_post)
