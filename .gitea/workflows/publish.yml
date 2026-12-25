@@ -1,0 +1,20 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to publish, e.g. v1.2.3
+        required: true
+
+jobs:
+  image:
+    uses: SleepyShoggoth/actions/.gitea/workflows/publish-image.yml@stable
+    secrets: inherit
+    with:
+      image: ghcr.io/rainerels/booru-scraper
+      tag: ${{ inputs.tag }}
