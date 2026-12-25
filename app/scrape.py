@@ -115,6 +115,7 @@ class ScrapeSpec:
     post_ids: list | None = None
     schedule_id: int | None = None
     stop_after_known: int | None = None
+    oldest_unfinished: int | None = None
     retry_of: int | None = None
 
 
@@ -219,6 +220,12 @@ async def add_notes(job, source, db_entry, post):
     return True
 
 
+def caught_up(spec, known_in_a_row, post):
+    if spec.stop_after_known is None or known_in_a_row < spec.stop_after_known:
+        return False
+    return spec.oldest_unfinished is None or post["id"] <= spec.oldest_unfinished
+
+
 async def find_new_posts(job, spec, new_posts, duplicates):
     source = SOURCES[spec.source]
     if spec.post_ids:
@@ -233,7 +240,7 @@ async def find_new_posts(job, spec, new_posts, duplicates):
             db_entry = await claim_if_new(job, spec.source, post, duplicates)
             if db_entry is None:
                 known_in_a_row += 1
-                if known_in_a_row == spec.stop_after_known:
+                if caught_up(spec, known_in_a_row, post):
                     job.log("info", f"Caught up after {known_in_a_row} known posts in a row")
                     return
                 continue
@@ -401,8 +408,9 @@ async def upload_posts(job, source, new_posts):
 
 
 async def close_run(job, run, claims):
+    unfinished = [failure["id"] for failure in job.failures]
     try:
-        await db.release_claims(claims)
+        unfinished += await db.release_claims(claims)
     except Exception as e:
         logger.exception("Releasing claims failed")
         job.error(f"Posts not uploaded stay claimed until the app restarts: {describe(e)}")
@@ -415,7 +423,7 @@ async def close_run(job, run, claims):
             **job.counters,
             status=job.status,
             log=job.lines,
-            failed_posts=[failure["id"] for failure in job.failures],
+            failed_posts=list(dict.fromkeys(unfinished)),
         )
     except Exception as e:
         logger.exception("Saving the run failed")
@@ -518,6 +526,7 @@ async def start_schedule(schedule):
         rating=schedule.rating,
         schedule_id=schedule.id,
         stop_after_known=SCHEDULED_STOP_AFTER_KNOWN,
+        oldest_unfinished=await db.oldest_unfinished_post(schedule.id),
     )
     return start_job(spec)
 

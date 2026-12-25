@@ -60,9 +60,13 @@ class FakeDb:
         self.posts[id]["links_pending"] = False
 
     async def release_claims(self, post_ids):
-        for id in post_ids:
-            if self.posts.get(id, {}).get("status") == "queued":
-                del self.posts[id]
+        released = [id for id in post_ids if self.posts.get(id, {}).get("status") == "queued"]
+        for id in released:
+            del self.posts[id]
+        return [source_post_id for _, source_post_id in released]
+
+    async def oldest_unfinished_post(self, schedule_id):
+        return None
 
     async def booru_post_for_md5(self, md5):
         ids = [p.get("szurubooru_post_id") for p in self.posts.values() if p["md5"] == md5]
@@ -975,6 +979,7 @@ def test_stopping_during_cleanup_lets_it_finish(monkeypatch, fake_db):
     async def slow_release(post_ids):
         closing.set()
         await asyncio.sleep(0.01)
+        return []
 
     monkeypatch.setattr(fake_db, "release_claims", slow_release)
     monkeypatch.setitem(scrape.SOURCES, "fake", FakeSource([]))
@@ -1047,3 +1052,38 @@ def test_a_run_ended_while_fetching_notes_releases_the_post(monkeypatch, fake_db
 
     assert fake_db.runs[1] == "stopped"
     assert fake_db.posts == {}
+
+
+def test_a_scheduled_run_reads_on_to_posts_the_last_one_left(monkeypatch, fake_db):
+    for id in (9, 8, 7, 6, 4, 3):
+        fake_db.posts[("fake", id)] = {"md5": f"md5-{id}", "status": "processed"}
+    use_szurubooru(monkeypatch, lambda request: httpx2.Response(200, json={"id": 7}))
+    source = FakeSource([fake_post(id) for id in range(9, 0, -1)])
+    monkeypatch.setitem(scrape.SOURCES, "fake", source)
+    spec = scrape.ScrapeSpec("fake", 10, stop_after_known=2, oldest_unfinished=5)
+
+    asyncio.run(scrape.run_scrape("job", run_job(), spec))
+
+    assert fake_db.posts[("fake", 5)]["status"] == "processed"
+    assert ("fake", 2) not in fake_db.posts
+
+
+def test_a_run_records_the_posts_it_never_got_to(monkeypatch, fake_db):
+    use_szurubooru(monkeypatch, lambda request: httpx2.Response(401, json={}))
+
+    run_fake_scrape(monkeypatch, FakeSource([fake_post(2), fake_post(1)]))
+
+    assert fake_db.posts == {}
+    assert sorted(fake_db.saved["failed_posts"]) == [1, 2]
+
+
+def test_a_schedule_starts_from_what_its_last_run_left(monkeypatch, fake_db):
+    async def oldest_unfinished_post(schedule_id):
+        return 42
+
+    monkeypatch.setattr(fake_db, "oldest_unfinished_post", oldest_unfinished_post)
+    started, _ = schedules_with(monkeypatch, fake_db, schedule())
+
+    asyncio.run(scrape.start_due_schedule())
+
+    assert started[0].oldest_unfinished == 42
