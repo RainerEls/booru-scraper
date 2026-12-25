@@ -18,3 +18,10 @@ jobs:
     with:
       image: ghcr.io/rainerels/booru-scraper
       tag: ${{ inputs.tag }}
+
+  github-release:
+    uses: SleepyShoggoth/actions/.gitea/workflows/github-release.yml@stable
+    secrets: inherit
+    with:
+      github_repo: RainerEls/booru-scraper
+      tag: ${{ inputs.tag }}
