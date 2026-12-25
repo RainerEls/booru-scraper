@@ -56,6 +56,7 @@ class Job:
         self.warned = set()
         self.task = None
         self.stop_status = None
+        self.closing = False
 
     def publish(self, event):
         self.events.append(event)
@@ -95,7 +96,7 @@ class Job:
         self.log("error", message)
 
     def stop(self, status="stopped"):
-        if self.task and self.stop_status is None:
+        if self.task and self.stop_status is None and not self.closing:
             self.stop_status = status
             self.task.cancel()
 
@@ -379,6 +380,28 @@ async def upload_posts(job, source, new_posts):
         raise problems.exceptions[0] from None
 
 
+async def close_run(job, run, claims):
+    try:
+        await db.release_claims(claims)
+    except Exception as e:
+        logger.exception("Releasing claims failed")
+        job.error(f"Posts not uploaded stay claimed until the app restarts: {describe(e)}")
+    report_failures(job)
+    if run is None:
+        return
+    try:
+        await db.update_run(
+            run,
+            **job.counters,
+            status=job.status,
+            log=job.lines,
+            failed_posts=[failure["id"] for failure in job.failures],
+        )
+    except Exception as e:
+        logger.exception("Saving the run failed")
+        job.error(f"The run's result could not be saved: {describe(e)}")
+
+
 async def run_scrape(run_id, job, spec):
     source = SOURCES[spec.source]
     new_posts = []
@@ -436,22 +459,22 @@ async def run_scrape(run_id, job, spec):
         logger.exception("Scrape failed")
         job.error(f"Scrape failed: {describe(e)}")
     finally:
-        await db.release_claims([entry for entry, _ in new_posts + duplicates])
-        report_failures(job)
-        if run is not None:
-            await db.update_run(
-                run,
-                **job.counters,
-                status=job.status,
-                log=job.lines,
-                failed_posts=[failure["id"] for failure in job.failures],
-            )
-        job.finish()
+        job.closing = True
+        try:
+            await close_run(job, run, [entry for entry, _ in new_posts + duplicates])
+        finally:
+            job.finish()
         await notify_run(job, spec)
 
 
 def active_jobs():
     return [job_id for job_id, job in jobs.items() if not job.finished]
+
+
+def ensure_finished(job):
+    if not job.finished:
+        job.status = job.stop_status or "error"
+        job.finish()
 
 
 def start_job(spec):
@@ -461,6 +484,7 @@ def start_job(spec):
     job = Job()
     jobs[job_id] = job
     job.task = asyncio.create_task(run_scrape(job_id, job, spec))
+    job.task.add_done_callback(lambda _: ensure_finished(job))
     return job_id
 
 

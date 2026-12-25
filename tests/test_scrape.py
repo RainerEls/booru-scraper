@@ -953,3 +953,56 @@ def test_a_post_missing_from_the_booru_stops_waiting_to_be_linked(monkeypatch, f
 )
 def test_parents_read_the_same_whichever_way_a_source_says_none(post, parent):
     assert FakeSource([]).parent_of(post) == parent
+
+
+@pytest.mark.parametrize("step", ["release_claims", "update_run"])
+def test_a_database_failure_at_the_end_still_finishes_the_job(monkeypatch, fake_db, step):
+    async def broken(*args, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(fake_db, step, broken)
+    use_szurubooru(monkeypatch, lambda request: httpx2.Response(200, json={"id": 7}))
+
+    messages = run_fake_scrape(monkeypatch, FakeSource([fake_post()]))
+
+    assert scrape.jobs["job"].finished
+    assert messages[-1] == {"status": "error"}
+
+
+def test_stopping_during_cleanup_lets_it_finish(monkeypatch, fake_db):
+    closing = asyncio.Event()
+
+    async def slow_release(post_ids):
+        closing.set()
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(fake_db, "release_claims", slow_release)
+    monkeypatch.setitem(scrape.SOURCES, "fake", FakeSource([]))
+
+    async def run():
+        job = scrape.jobs[scrape.start_job(scrape.ScrapeSpec("fake", 1))]
+        await closing.wait()
+        job.stop()
+        await job.task
+        return job
+
+    job = asyncio.run(run())
+
+    assert job.finished
+    assert fake_db.runs[1] == "done"
+
+
+def test_a_job_stopped_before_it_starts_is_finished(monkeypatch, fake_db):
+    monkeypatch.setitem(scrape.SOURCES, "fake", FakeSource([]))
+
+    async def run():
+        job = scrape.jobs[scrape.start_job(scrape.ScrapeSpec("fake", 1))]
+        job.stop()
+        await asyncio.gather(job.task, return_exceptions=True)
+        await asyncio.sleep(0)
+        return job
+
+    job = asyncio.run(run())
+
+    assert job.events[-1] == {"status": "stopped"}
+    assert job.finished
