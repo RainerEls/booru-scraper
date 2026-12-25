@@ -195,8 +195,14 @@ async def claim_post(source, source_post_id, md5, image_url, status, parent_post
 
 
 async def release_claims(post_ids):
-    if post_ids:
-        await write(delete(Posts).where(Posts.id.in_(post_ids), Posts.status == "queued"))
+    """Delete the claims that never got anywhere, and return their ids at the source."""
+    if not post_ids:
+        return []
+    release = delete(Posts).where(Posts.id.in_(post_ids), Posts.status == "queued").returning(Posts.source_post_id)
+    async with Session() as session:
+        released = (await session.scalars(release)).all()
+        await session.commit()
+        return released
 
 
 async def release_stale_claims():
@@ -318,6 +324,13 @@ async def update_run(id, total, processed, skipped, failed, status, log, failed_
 async def get_run(id):
     async with Session() as session:
         return await session.get(Runs, id)
+
+
+async def oldest_unfinished_post(schedule_id):
+    """The lowest id at the source that the schedule's last run found but didn't finish."""
+    query = select(Runs.failed_posts).where(Runs.schedule_id == schedule_id).order_by(Runs.id.desc()).limit(1)
+    async with Session() as session:
+        return min(await session.scalar(query) or [], default=None)
 
 
 async def get_schedules():

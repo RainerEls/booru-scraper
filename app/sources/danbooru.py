@@ -3,7 +3,7 @@ import logging
 import math
 import re
 import time
-from itertools import combinations
+from itertools import batched, combinations
 
 from app import config, http
 from app.http import ApiError, api_get, run_log
@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 API_URL = "https://danbooru.donmai.us"
 PAGE_SIZE = 200
+ALIAS_BATCH = 100
 MAX_NUMBERED_PAGES = 1000
 POST_FIELDS = (
     "id,md5,parent_id,rating,source,last_noted_at,file_ext,file_url,large_file_url,image_width,image_height,"
@@ -74,17 +75,33 @@ async def tag_limit():
 
 
 async def canonical_names(names):
-    r = await paced_get(
-        "tag_aliases.json",
-        {
-            "search[antecedent_name_comma]": ",".join(names),
-            "search[status]": "active",
-            "limit": len(names),
-            "only": "antecedent_name,consequent_name",
-        },
-    )
-    aliases = {alias["antecedent_name"]: alias["consequent_name"] for alias in r.json()}
+    aliases = {}
+    for batch in batched(names, ALIAS_BATCH):
+        r = await paced_get(
+            "tag_aliases.json",
+            {
+                "search[antecedent_name_comma]": ",".join(batch),
+                "search[status]": "active",
+                "limit": len(batch),
+                "only": "antecedent_name,consequent_name",
+            },
+        )
+        aliases.update((alias["antecedent_name"], alias["consequent_name"]) for alias in r.json())
     return [aliases.get(name, name) for name in names]
+
+
+async def plan_blacklist(terms):
+    """Split a blacklist into tag names and a pattern for its wildcards, to check on each post."""
+    terms = list(dict.fromkeys(term.lower() for term in terms))
+    metatags = [term for term in terms if METATAG.match(term)]
+    if metatags:
+        run_log.get()(
+            "warning",
+            f"Danbooru blacklists only match tag names, so these have no effect as metatags: {' '.join(metatags)}",
+        )
+    wildcards = [re.escape(term).replace(r"\*", ".*") for term in terms if "*" in term]
+    names = await canonical_names([term for term in terms if "*" not in term])
+    return set(names), re.compile("|".join(wildcards)) if wildcards else None
 
 
 async def pair_size(pair):
@@ -152,7 +169,8 @@ class DanbooruSource(PostTaggedSource):
 
     async def search_posts(self, tags="", blacklist_tags="", rating=None):
         terms, required, excluded = await plan_search(self.search_terms(tags, "", rating))
-        blacklist = excluded.union(blacklist_tags.split())
+        names, wildcards = await plan_blacklist(blacklist_tags.split())
+        blacklist = excluded | names
         logger.debug(terms)
         scanned = matched = 0
 
@@ -163,6 +181,8 @@ class DanbooruSource(PostTaggedSource):
             post_tags = post["tag_string"].split()
             # Account-restricted posts come back without a file.
             if not post.get("file_url") or blacklist.intersection(post_tags) or not required.issubset(post_tags):
+                continue
+            if wildcards and any(wildcards.fullmatch(tag) for tag in post_tags):
                 continue
             matched += 1
             for field, category in self.tag_categories.items():

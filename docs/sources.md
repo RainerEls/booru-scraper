@@ -21,7 +21,7 @@ You can still search for more tags. Danbooru lists every tag on each post it ret
 - Sorted searches can only reach the first 200,000 posts, so later matches are missed. The run warns you when this applies.
 - Danbooru times out sorting tags with millions of posts, such as `1girl order:score`. Add a rarer tag or remove `order:`.
 
-The blacklist is always applied by the app, so it doesn't count towards the limit.
+The blacklist is always applied by the app, so it doesn't count towards the limit. It matches tag names, their aliases and wildcards like `*_text`. Metatags like `rating:e` can't be blacklisted on Danbooru.
 
 Danbooru asks for around 1 read request a second in longer sessions, which is the default.
 

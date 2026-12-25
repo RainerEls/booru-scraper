@@ -56,6 +56,7 @@ class Job:
         self.warned = set()
         self.task = None
         self.stop_status = None
+        self.closing = False
 
     def publish(self, event):
         self.events.append(event)
@@ -95,7 +96,7 @@ class Job:
         self.log("error", message)
 
     def stop(self, status="stopped"):
-        if self.task and self.stop_status is None:
+        if self.task and self.stop_status is None and not self.closing:
             self.stop_status = status
             self.task.cancel()
 
@@ -114,6 +115,7 @@ class ScrapeSpec:
     post_ids: list | None = None
     schedule_id: int | None = None
     stop_after_known: int | None = None
+    oldest_unfinished: int | None = None
     retry_of: int | None = None
 
 
@@ -144,6 +146,12 @@ async def merge_uploaded_post(job, source, db_entry, post, other_post):
         job.count("skipped", f"Post {post['id']} already uploaded, merged into booru post {other_post}")
 
 
+def record_failure(job, post, e):
+    logger.exception(f"Unhandled exception processing post {post['id']}")
+    job.failures.append({"id": post["id"], "error": describe(e), "url": post["file_url"], "tags": post["tags"]})
+    job.count("failed", f"Post {post['id']} failed: {describe(e)}", "error")
+
+
 async def process_post(source, db_entry, post, semaphore, job):
     async with semaphore:
         try:
@@ -172,9 +180,7 @@ async def process_post(source, db_entry, post, semaphore, job):
         except SetupProblem:
             raise
         except Exception as e:
-            logger.exception(f"Unhandled exception processing post {post['id']}")
-            job.failures.append({"id": post["id"], "error": describe(e), "url": post["file_url"], "tags": post["tags"]})
-            job.count("failed", f"Post {post['id']} failed: {describe(e)}", "error")
+            record_failure(job, post, e)
         finally:
             job.advance()
 
@@ -201,6 +207,25 @@ async def claim_if_new(job, source_name, post, duplicates):
     return db_entry
 
 
+async def add_notes(job, source, db_entry, post):
+    """Fetch a post's notes, or release the post so a later run can upload it complete. Says if it worked."""
+    try:
+        post["notes"] = await source.grab_notes(post)
+    except SetupProblem:
+        raise
+    except Exception as e:
+        await db.release_claims([db_entry])
+        record_failure(job, post, e)
+        return False
+    return True
+
+
+def caught_up(spec, known_in_a_row, post):
+    if spec.stop_after_known is None or known_in_a_row < spec.stop_after_known:
+        return False
+    return spec.oldest_unfinished is None or post["id"] <= spec.oldest_unfinished
+
+
 async def find_new_posts(job, spec, new_posts, duplicates):
     source = SOURCES[spec.source]
     if spec.post_ids:
@@ -215,15 +240,16 @@ async def find_new_posts(job, spec, new_posts, duplicates):
             db_entry = await claim_if_new(job, spec.source, post, duplicates)
             if db_entry is None:
                 known_in_a_row += 1
-                if known_in_a_row == spec.stop_after_known:
+                if caught_up(spec, known_in_a_row, post):
                     job.log("info", f"Caught up after {known_in_a_row} known posts in a row")
                     return
                 continue
             known_in_a_row = 0
-            post["notes"] = await source.grab_notes(post)
             new_posts.append((db_entry, post))
+            if not await add_notes(job, source, db_entry, post):
+                new_posts.pop()
             job.advance()
-            if len(new_posts) >= spec.limit:
+            if len(new_posts) + len(job.failures) >= spec.limit:
                 return
     except SetupProblem:
         raise
@@ -278,8 +304,10 @@ async def merge_duplicates(job, source, duplicates):
     for db_entry, post in duplicates:
         booru_post = await db.booru_post_for_md5(post["md5"])
         if booru_post is None:
-            post["notes"] = await source.grab_notes(post)
-            await process_post(source, db_entry, post, semaphore, job)
+            if await add_notes(job, source, db_entry, post):
+                await process_post(source, db_entry, post, semaphore, job)
+            else:
+                job.advance()
             continue
         try:
             await merge_duplicate(job, source, db_entry, post, booru_post)
@@ -379,6 +407,29 @@ async def upload_posts(job, source, new_posts):
         raise problems.exceptions[0] from None
 
 
+async def close_run(job, run, claims):
+    unfinished = [failure["id"] for failure in job.failures]
+    try:
+        unfinished += await db.release_claims(claims)
+    except Exception as e:
+        logger.exception("Releasing claims failed")
+        job.error(f"Posts not uploaded stay claimed until the app restarts: {describe(e)}")
+    report_failures(job)
+    if run is None:
+        return
+    try:
+        await db.update_run(
+            run,
+            **job.counters,
+            status=job.status,
+            log=job.lines,
+            failed_posts=list(dict.fromkeys(unfinished)),
+        )
+    except Exception as e:
+        logger.exception("Saving the run failed")
+        job.error(f"The run's result could not be saved: {describe(e)}")
+
+
 async def run_scrape(run_id, job, spec):
     source = SOURCES[spec.source]
     new_posts = []
@@ -436,22 +487,22 @@ async def run_scrape(run_id, job, spec):
         logger.exception("Scrape failed")
         job.error(f"Scrape failed: {describe(e)}")
     finally:
-        await db.release_claims([entry for entry, _ in new_posts + duplicates])
-        report_failures(job)
-        if run is not None:
-            await db.update_run(
-                run,
-                **job.counters,
-                status=job.status,
-                log=job.lines,
-                failed_posts=[failure["id"] for failure in job.failures],
-            )
-        job.finish()
+        job.closing = True
+        try:
+            await close_run(job, run, [entry for entry, _ in new_posts + duplicates])
+        finally:
+            job.finish()
         await notify_run(job, spec)
 
 
 def active_jobs():
     return [job_id for job_id, job in jobs.items() if not job.finished]
+
+
+def ensure_finished(job):
+    if not job.finished:
+        job.status = job.stop_status or "error"
+        job.finish()
 
 
 def start_job(spec):
@@ -461,6 +512,7 @@ def start_job(spec):
     job = Job()
     jobs[job_id] = job
     job.task = asyncio.create_task(run_scrape(job_id, job, spec))
+    job.task.add_done_callback(lambda _: ensure_finished(job))
     return job_id
 
 
@@ -474,6 +526,7 @@ async def start_schedule(schedule):
         rating=schedule.rating,
         schedule_id=schedule.id,
         stop_after_known=SCHEDULED_STOP_AFTER_KNOWN,
+        oldest_unfinished=await db.oldest_unfinished_post(schedule.id),
     )
     return start_job(spec)
 
