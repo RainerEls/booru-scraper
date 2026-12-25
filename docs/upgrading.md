@@ -4,10 +4,13 @@ Update your checkout and restart. The app brings the database up to date when it
 
 ```bash
 git pull
+docker compose pull
 docker compose up -d
 ```
 
-Add `--build` if you build the image from source.
+The compose file follows the newest release. To stay on one version, set the image tag in `docker-compose.yml` to that version, such as `0.3.0`.
+
+If you build the image from source, skip the pull and run `docker compose up -d --build`.
 
 ## Going back to an older version
 
