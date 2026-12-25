@@ -95,11 +95,7 @@ def test_blacklist_is_applied_locally_and_restricted_posts_are_dropped(monkeypat
     del posts[2]["file_url"]
     tags_sent = []
 
-    def handler(request):
-        tags_sent.append(request.url.params["tags"])
-        return httpx2.Response(200, json=posts)
-
-    use_danbooru(monkeypatch, handler)
+    use_danbooru(monkeypatch, over_limit_handler(tags_sent, posts))
     results = collect(DanbooruSource(), tags="cat", blacklist_tags="dog")
 
     assert [p["id"] for p in results] == [1]
@@ -365,3 +361,27 @@ def test_notes_come_through_as_markdown(monkeypatch):
     assert asyncio.run(source.grab_notes({"id": 1, "last_noted_at": "2026-01-01"})) == [
         {"x": 1, "y": 2, "width": 3, "height": 4, "body": "**hi**"}
     ]
+
+
+def test_blacklist_entries_match_whatever_their_case_alias_or_wildcard(monkeypatch):
+    posts = [tagged(1, "cat"), tagged(2, "cat real_name"), tagged(3, "cat english_text"), tagged(4, "cat dog")]
+    use_danbooru(monkeypatch, over_limit_handler([], posts, aliases={"alias": "real_name"}))
+
+    results = collect(DanbooruSource(), tags="cat", blacklist_tags="Alias *_text DOG")
+
+    assert [p["id"] for p in results] == [1]
+
+
+def test_blacklisted_metatags_are_reported(monkeypatch):
+    messages = []
+    token = http.run_log.set(lambda level, message: messages.append((level, message)))
+    use_danbooru(monkeypatch, over_limit_handler([]))
+    try:
+        collect(DanbooruSource(), tags="cat", blacklist_tags="rating:e dog")
+    finally:
+        http.run_log.reset(token)
+
+    [(level, message)] = messages
+    assert level == "warning"
+    assert "rating:e" in message
+    assert "dog" not in message
