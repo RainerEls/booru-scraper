@@ -12,7 +12,18 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from app import auth, config, db, http, integrity, scrape, settings
-from app.scrape import SOURCES, Job, ScrapeSpec, active_jobs, jobs, next_run, start_job, start_schedule
+from app.scrape import (
+    SOURCES,
+    Job,
+    ScrapeSpec,
+    active_jobs,
+    jobs,
+    next_run,
+    queued_jobs,
+    running_job,
+    start_job,
+    start_schedule,
+)
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.getLevelName(config.LOGLEVEL))
@@ -214,7 +225,18 @@ async def start_repull(check_id: int, background_tasks: BackgroundTasks):
 
 @app.get("/api/scrapes/active")
 async def active_scrapes():
-    return active_jobs()
+    queued = [
+        {
+            "job_id": job_id,
+            "source": spec.source,
+            "tags": spec.tags,
+            "blacklist_tags": spec.blacklist_tags,
+            "rating": spec.rating,
+            "limit": spec.limit,
+        }
+        for job_id, spec in queued_jobs().items()
+    ]
+    return {"running": running_job(), "queued": queued}
 
 
 def get_job(job_id):
@@ -256,7 +278,7 @@ async def save_settings(request: Request, change: SettingsChange):
     if not settings_editable():
         raise HTTPException(status_code=403, detail="Settings are read-only without a login")
     if active_jobs() or check_busy(await db.get_checks()):
-        raise HTTPException(status_code=409, detail="Wait for the running scrape or check to finish")
+        raise HTTPException(status_code=409, detail="Wait for running and queued scrapes and checks to finish")
     try:
         await settings.save(change.values, change.cleared)
     except settings.Invalid as e:
@@ -291,6 +313,13 @@ async def begin_scrape(scrape_request: Scrape):
 async def stop_scrape(job: Annotated[Job, Depends(get_job)]):
     job.stop()
     return {}
+
+
+@app.delete("/api/scrapes/{job_id}", status_code=204)
+async def cancel_queued_scrape(job: Annotated[Job, Depends(get_job)]):
+    if job.task:
+        raise HTTPException(status_code=409, detail="That scrape has already started")
+    job.stop()
 
 
 @app.post("/api/runs/{run_id}/retry")
@@ -356,6 +385,4 @@ async def run_schedule_now(schedule_id: int):
     if schedule is None:
         raise HTTPException(status_code=404, detail="Unknown schedule")
     require_configured(schedule.source)
-    if active_jobs():
-        raise HTTPException(status_code=409, detail="A scrape is already running")
     return {"job_id": await start_schedule(schedule)}

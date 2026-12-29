@@ -15,6 +15,7 @@ Pull posts from booru-style image boards into your self-hosted [szurubooru](http
 - Gelbooru, Danbooru, Yandere, e621 and Rule34
 - Filter by rating and tags, with a blacklist per scrape or for every scrape
 - Live progress and logs, with a stop button
+- Start more scrapes while one runs: they queue and run in turn, and can be cancelled before they start
 - Danbooru searches past the free account's 2-tag limit
 
 **Your library**

@@ -82,6 +82,31 @@
 </div>
 
 
+<div id="queue-section" class="hidden">
+
+  <div class="section-head">
+    <h2>Queue</h2>
+    <div class="rule"></div>
+  </div>
+
+  <div class="card card--flush" role="region" aria-label="Queued scrapes" tabindex="0">
+    <table class="history-table">
+      <thead>
+        <tr>
+          <th scope="col">Source</th>
+          <th scope="col">Rating</th>
+          <th scope="col">Tags</th>
+          <th scope="col">Blacklisted</th>
+          <th scope="col" class="num">Limit</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody id="queue-body"></tbody>
+    </table>
+  </div>
+
+</div>
+
 <div id="progress-section" class="hidden">
 
   <div class="section-head">
@@ -205,6 +230,10 @@
 
   const stopBtn = document.getElementById('stop-btn');
 
+  const queueSection = document.getElementById('queue-section');
+  const queueBody = document.getElementById('queue-body');
+  const QUEUE_POLL_MS = 3000;
+
   let eventSource = null;
   let currentJob = null;
 
@@ -267,8 +296,7 @@
     statusBadge.className = 'status-badge status-badge--running';
     statusBadge.textContent = 'Running';
     progressSection.classList.remove('hidden');
-    submitBtn.disabled = true;
-    submitLabel.textContent = 'Running…';
+    submitLabel.textContent = 'Add to Queue';
     stopBtn.classList.remove('hidden');
     stopBtn.disabled = false;
   }
@@ -280,7 +308,6 @@
   }
 
   function setFinished(badgeClass, badgeText) {
-    submitBtn.disabled = false;
     submitLabel.textContent = 'Start Scrape';
     stopBtn.classList.add('hidden');
     statusBadge.className = 'status-badge status-badge--' + badgeClass;
@@ -318,11 +345,13 @@
         eventSource.close();
         if (msg.status === 'done') showProgress(100);
         setFinished(msg.status, STATUS_LABELS[msg.status]);
+        refreshQueue();
       }
     };
 
     eventSource.onerror = function() {
       eventSource.close();
+      currentJob = null;
       setFinished('error', 'Offline');
     };
   }
@@ -332,11 +361,52 @@
     apiCall(`/api/scrapes/${currentJob}/stop`, { method: 'POST' }).then(res => { if (!res) this.disabled = false; });
   });
 
-  fetch('/api/scrapes/active')
-    .then(res => res.json())
-    .then(active => {
-      if (active.length) followJob(active[active.length - 1]);
+  function queueRow(job) {
+    const row = document.createElement('tr');
+    const rating = job.rating || 'any';
+    const cells = [
+      [job.source],
+      [rating.charAt(0).toUpperCase() + rating.slice(1)],
+      [job.tags || '—', 'tags-cell'],
+      [job.blacklist_tags || '—', 'blacklist-cell'],
+      [job.limit, 'num'],
+    ];
+    cells.forEach(([text, className]) => {
+      const cell = row.insertCell();
+      cell.textContent = text;
+      if (className) cell.className = className;
     });
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn btn--danger icon icon-delete';
+    cancel.textContent = 'Cancel';
+    cancel.setAttribute('aria-label', `Cancel: ${job.source} ${job.tags || 'all posts'}`);
+    cancel.addEventListener('click', () => {
+      apiCall(`/api/scrapes/${job.job_id}`, { method: 'DELETE' }).then(refreshQueue);
+    });
+    const actions = row.insertCell();
+    actions.className = 'schedule-actions';
+    actions.appendChild(cancel);
+    return row;
+  }
+
+  let shownQueue = '';
+
+  async function refreshQueue() {
+    const res = await fetch('/api/scrapes/active').catch(() => null);
+    if (!res || !res.ok) return;
+    const { running, queued } = await res.json();
+    const listed = JSON.stringify(queued);
+    if (listed !== shownQueue) {
+      shownQueue = listed;
+      queueBody.replaceChildren(...queued.map(queueRow));
+      queueSection.classList.toggle('hidden', !queued.length);
+    }
+    if (running && running !== currentJob) followJob(running);
+  }
+
+  refreshQueue();
+  setInterval(refreshQueue, QUEUE_POLL_MS);
 
   function formValues() {
     return {
@@ -384,9 +454,10 @@
   form.addEventListener('submit', function(e) {
     e.preventDefault();
 
+    submitBtn.disabled = true;
     sendJson('/scrape', 'POST', formValues())
-    .then(res => res && res.json())
-    .then(data => { if (data) followJob(data.job_id); });
+    .then(refreshQueue)
+    .finally(() => { submitBtn.disabled = false; });
   });
 </script>
 {% endblock %}
