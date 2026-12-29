@@ -28,7 +28,7 @@ Most settings live on the app's **Settings** page and apply without a restart. A
 
 The Szurubooru account needs permission to create posts. Merging duplicates and linking related posts also need permission to edit them; without it, runs carry on and log a warning.
 
-Saving waits for any running scrape or integrity check to finish.
+Saving waits for any running or queued scrape, and any integrity check, to finish.
 
 ## Using `.env` for page settings
 

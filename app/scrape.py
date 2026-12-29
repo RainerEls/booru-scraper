@@ -44,7 +44,8 @@ async def apply_settings():
 
 
 class Job:
-    def __init__(self):
+    def __init__(self, spec=None):
+        self.spec = spec
         self.events = []
         self.updated = asyncio.Event()
         self.finished = False
@@ -96,7 +97,10 @@ class Job:
         self.log("error", message)
 
     def stop(self, status="stopped"):
-        if self.task and self.stop_status is None and not self.closing:
+        if self.task is None and not self.finished:
+            self.status = status
+            self.finish()
+        elif self.task and self.stop_status is None and not self.closing:
             self.stop_status = status
             self.task.cancel()
 
@@ -439,6 +443,8 @@ async def run_scrape(run_id, job, spec):
     logger.info(f"Scrape started: {spec}")
 
     try:
+        if spec.schedule_id is not None:
+            spec.oldest_unfinished = await db.oldest_unfinished_post(spec.schedule_id)
         run = await db.create_run(
             uuid=run_id,
             source=spec.source,
@@ -499,6 +505,14 @@ def active_jobs():
     return [job_id for job_id, job in jobs.items() if not job.finished]
 
 
+def running_job():
+    return next((job_id for job_id in active_jobs() if jobs[job_id].task), None)
+
+
+def queued_jobs():
+    return {job_id: jobs[job_id].spec for job_id in active_jobs() if not jobs[job_id].task}
+
+
 def ensure_finished(job):
     if not job.finished:
         job.status = job.stop_status or "error"
@@ -509,11 +523,24 @@ def start_job(spec):
     for job_id in [job_id for job_id, job in jobs.items() if job.finished]:
         del jobs[job_id]
     job_id = str(uuid.uuid4())
-    job = Job()
-    jobs[job_id] = job
-    job.task = asyncio.create_task(run_scrape(job_id, job, spec))
-    job.task.add_done_callback(lambda _: ensure_finished(job))
+    jobs[job_id] = Job(spec)
+    start_next_job()
     return job_id
+
+
+def start_next_job():
+    """Start the longest waiting job, unless one is running. Jobs wait in the order they were added."""
+    if running_job() or not (waiting := queued_jobs()):
+        return
+    job_id, spec = next(iter(waiting.items()))
+    job = jobs[job_id]
+    job.task = asyncio.create_task(run_scrape(job_id, job, spec))
+
+    def done(_):
+        ensure_finished(job)
+        start_next_job()
+
+    job.task.add_done_callback(done)
 
 
 async def start_schedule(schedule):
@@ -526,7 +553,6 @@ async def start_schedule(schedule):
         rating=schedule.rating,
         schedule_id=schedule.id,
         stop_after_known=SCHEDULED_STOP_AFTER_KNOWN,
-        oldest_unfinished=await db.oldest_unfinished_post(schedule.id),
     )
     return start_job(spec)
 
@@ -551,6 +577,9 @@ async def run_schedules():
 
 
 async def interrupt_jobs():
+    for job_id, spec in queued_jobs().items():
+        logger.warning(f"Dropped from the queue by shutdown: {spec}")
+        jobs[job_id].stop("interrupted")
     for job in jobs.values():
         job.stop("interrupted")
     await asyncio.gather(*[job.task for job in jobs.values() if job.task], return_exceptions=True)

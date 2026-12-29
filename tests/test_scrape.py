@@ -136,6 +136,11 @@ def fake_db(monkeypatch):
     return db
 
 
+@pytest.fixture(autouse=True)
+def empty_queue():
+    scrape.jobs.clear()
+
+
 def use_szurubooru(monkeypatch, handler):
     monkeypatch.setattr(szurubooru, "session", mock_client(handler))
 
@@ -572,10 +577,92 @@ def test_unknown_jobs_are_not_found():
 
 def test_only_unfinished_jobs_are_active():
     job = run_job()
+    job.task = object()
     client = TestClient(main.app)
-    assert "job" in client.get("/api/scrapes/active").json()
+    assert client.get("/api/scrapes/active").json() == {"running": "job", "queued": []}
     job.finished = True
-    assert "job" not in client.get("/api/scrapes/active").json()
+    assert client.get("/api/scrapes/active").json() == {"running": None, "queued": []}
+
+
+class HeldSource(FakeSource):
+    """Keeps each search open until released, and records the order searches began in."""
+
+    def __init__(self):
+        super().__init__([])
+        self.searched = []
+        self.release = asyncio.Event()
+
+    async def search_posts(self, tags="", blacklist_tags="", rating=None):
+        self.searched.append(tags)
+        await self.release.wait()
+        for post in self.posts:
+            yield post
+
+
+def held_queue(monkeypatch, *searches):
+    source = HeldSource()
+    monkeypatch.setitem(scrape.SOURCES, "fake", source)
+    job_ids = [scrape.start_job(scrape.ScrapeSpec("fake", 1, tags=tags)) for tags in searches]
+    return source, job_ids
+
+
+async def drain():
+    while scrape.active_jobs():
+        await asyncio.sleep(0)
+
+
+def test_scrapes_queue_behind_the_running_one_and_start_in_order(monkeypatch, fake_db):
+    async def run():
+        source, job_ids = held_queue(monkeypatch, "a", "b", "c")
+        assert scrape.running_job() == job_ids[0]
+        assert [spec.tags for spec in scrape.queued_jobs().values()] == ["b", "c"]
+        source.release.set()
+        await asyncio.wait_for(drain(), 1)
+        return source.searched
+
+    assert asyncio.run(run()) == ["a", "b", "c"]
+
+
+def test_stopping_the_running_scrape_starts_the_next(monkeypatch, fake_db):
+    async def run():
+        source, job_ids = held_queue(monkeypatch, "a", "b")
+        while not source.searched:
+            await asyncio.sleep(0)
+        scrape.jobs[job_ids[0]].stop()
+        source.release.set()
+        await asyncio.wait_for(drain(), 1)
+        return source.searched
+
+    assert asyncio.run(run()) == ["a", "b"]
+
+
+def test_a_queued_scrape_can_be_cancelled_but_not_a_running_one(monkeypatch, fake_db):
+    async def run():
+        source, (first, second, third) = held_queue(monkeypatch, "a", "b", "c")
+        with pytest.raises(main.HTTPException) as refused:
+            await main.cancel_queued_scrape(scrape.jobs[first])
+        assert refused.value.status_code == 409
+        await main.cancel_queued_scrape(scrape.jobs[second])
+        source.release.set()
+        await asyncio.wait_for(drain(), 1)
+        return source.searched, scrape.jobs[second].events
+
+    searched, events = asyncio.run(run())
+
+    assert searched == ["a", "c"]
+    assert events == [{"status": "stopped"}]
+
+
+def test_shutting_down_drops_the_queue(monkeypatch, fake_db):
+    async def run():
+        source, _ = held_queue(monkeypatch, "a", "b")
+        while not source.searched:
+            await asyncio.sleep(0)
+        await scrape.interrupt_jobs()
+        await asyncio.sleep(0)
+        return source.searched, scrape.active_jobs()
+
+    assert asyncio.run(run()) == (["a"], [])
 
 
 def test_only_missing_tag_categories_are_created(monkeypatch):
@@ -1077,13 +1164,14 @@ def test_a_run_records_the_posts_it_never_got_to(monkeypatch, fake_db):
     assert sorted(fake_db.saved["failed_posts"]) == [1, 2]
 
 
-def test_a_schedule_starts_from_what_its_last_run_left(monkeypatch, fake_db):
+def test_a_scheduled_run_starts_from_what_its_last_run_left(monkeypatch, fake_db):
     async def oldest_unfinished_post(schedule_id):
         return 42
 
     monkeypatch.setattr(fake_db, "oldest_unfinished_post", oldest_unfinished_post)
-    started, _ = schedules_with(monkeypatch, fake_db, schedule())
+    monkeypatch.setitem(scrape.SOURCES, "fake", FakeSource([]))
+    spec = scrape.ScrapeSpec("fake", 1, schedule_id=1)
 
-    asyncio.run(scrape.start_due_schedule())
+    asyncio.run(scrape.run_scrape("job", run_job(), spec))
 
-    assert started[0].oldest_unfinished == 42
+    assert spec.oldest_unfinished == 42

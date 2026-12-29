@@ -12,6 +12,10 @@ A run stops, with the reason in its log and a `scrape_failed` notification, when
 
 If a search fails partway, the posts already found are still uploaded. A post or tag that fails is reported and tried again by a later run. Rate limits and server errors are retried first.
 
+## Queued scrapes
+
+The queue is held in memory, so restarting or updating the app drops the scrapes still waiting in it. Start them again afterwards.
+
 ## Known quirks
 
 - Yandere ignores bad credentials and answers as if you weren't logged in, so a wrong key there can't be detected.
